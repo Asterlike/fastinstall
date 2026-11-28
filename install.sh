@@ -15,7 +15,7 @@
 #   - Готовую CLI-утилиту управления `selfsni` (/usr/local/bin/selfsni)
 #
 # Быстрый запуск:
-#   bash <(curl -fsSL "https://raw.githubusercontent.com/<USER>/<REPO>/refs/heads/main/install.sh")
+#   bash <(curl -fsSL "https://raw.githubusercontent.com/Asterlike/fastinstall/refs/heads/main/install.sh")
 #
 # Автоматический (неинтерактивный) режим:
 #   DOMAIN=node1.example.com PANEL_IP=1.2.3.4 bash install.sh
