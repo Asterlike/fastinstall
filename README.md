@@ -1,5 +1,7 @@
 # fastinstall
 
+> **Сторонний мой проект:** [Zapret2UI](https://github.com/Asterlike/zapret2UI) ([документация](https://asterlike.github.io/zapret2UI/), [Telegram-канал](https://t.me/Zapret2UI))
+
 Скрипт автоматической подготовки VPS (Debian / Ubuntu) под ноду **Remnawave (`remnanode`)** с одновременной работой трёх транспортов:
 
 - **VLESS TCP (RAW) + Reality (SelfSNI)** на порту `443/tcp`
