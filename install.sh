@@ -215,11 +215,11 @@ collect_input() {
   valid_xhttp_path "$XHTTP_PATH" || die "Некорректный путь xHTTP: '$XHTTP_PATH'"
 }
 
-# Проверка A-записи домена через внешние DNS-резолверы (1.1.1.1, 8.8.8.8, 9.9.9.9),
+# Проверка A-записи (и AAAA, если есть) домена через внешние DNS-резолверы (1.1.1.1, 8.8.8.8, 9.9.9.9),
 # чтобы не зависеть от локального кэша и сразу поймать проксирование Cloudflare (оранжевое облако).
 # На совсем голой системе (до apt install dnsutils) честно падаем на системный getent.
 check_dns() {
-  local server_ip resolver resolved mismatch=0 answer=""
+  local server_ip server_ip6 resolver resolved resolved6 mismatch=0 answer=""
   server_ip="$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || curl -4 -fsS --max-time 8 https://icanhazip.com 2>/dev/null || true)"
   server_ip="${server_ip//[[:space:]]/}"
   if [[ -z $server_ip ]] && command -v ip >/dev/null 2>&1; then
@@ -248,6 +248,30 @@ check_dns() {
         log "DNS $resolver: $DOMAIN -> $resolved"
       fi
     done
+
+    # Если у домена есть AAAA-запись, а сервер без IPv6 (или IPv6 другой), Let's Encrypt пойдёт по IPv6 и упадёт.
+    if command -v dig >/dev/null 2>&1; then
+      resolved6="$(dig +short +time=2 +tries=1 @1.1.1.1 "$DOMAIN" AAAA 2>/dev/null | grep -E ':' | tr '\n' ' ' | sed 's/ $//' || true)"
+      if [[ -n $resolved6 ]]; then
+        server_ip6=""
+        if command -v ip >/dev/null 2>&1; then
+          server_ip6="$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ' || true)"
+        fi
+        if [[ -z ${server_ip6// /} ]]; then
+          warn "DNS (AAAA): у $DOMAIN есть IPv6-запись ($resolved6), но на сервере нет глобального IPv6 — Let's Encrypt может не выпустить сертификат."
+          mismatch=1
+        else
+          local hit6=0 r6
+          for r6 in $resolved6; do
+            [[ " $server_ip6 " == *" $r6 "* ]] && hit6=1
+          done
+          if (( ! hit6 )); then
+            warn "DNS (AAAA): $DOMAIN -> $resolved6, не совпадает с IPv6 сервера ($server_ip6)"
+            mismatch=1
+          fi
+        fi
+      fi
+    fi
   else
     resolved="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/ $//' || true)"
     if [[ -n $server_ip && " $resolved " != *" $server_ip "* ]]; then
@@ -259,10 +283,10 @@ check_dns() {
   fi
 
   if (( mismatch )); then
-    warn "Без точной A-записи на IP сервера (${server_ip:-?}) Let's Encrypt не выпустит сертификат."
+    warn "Без точных DNS-записей на IP сервера (${server_ip:-?}) Let's Encrypt не выпустит сертификат."
     warn "Если используете Cloudflare — отключите проксирование (переключите облако в серое / DNS Only)."
     ask answer "Продолжить установку несмотря на несовпадение DNS? [y/N]: "
-    [[ $answer =~ ^[Yy]$ ]] || die "Остановлено. Поправь A-запись и запусти скрипт заново."
+    [[ $answer =~ ^[Yy]$ ]] || die "Остановлено. Поправь DNS-записи и запусти скрипт заново."
   fi
 }
 
@@ -745,7 +769,16 @@ EOF
   sleep 1
   [[ -S $SOCK ]] || warn "Сокет ${SOCK} не появился, проверь: systemctl status nginx"
 
-  # Настраиваем logrotate, чтобы логи заглушки не съели диск на дешёвом VPS.
+  # Настраиваем logrotate с учётом реального пользователя nginx (www-data или nginx), чтобы логи не съели диск.
+  local ngx_user="www-data" u=""
+  if [[ -r /etc/nginx/nginx.conf ]]; then
+    u="$(awk '/^[[:space:]]*user[[:space:]]+/{gsub(/;/,"",$2); print $2; exit}' /etc/nginx/nginx.conf 2>/dev/null || true)"
+    if [[ -n $u ]] && id "$u" >/dev/null 2>&1; then
+      ngx_user="$u"
+    fi
+  fi
+  id "$ngx_user" >/dev/null 2>&1 || ngx_user="root"
+
   cat > /etc/logrotate.d/selfsni <<EOF
 ${NGX_ACCESS_LOG} ${NGX_ERROR_LOG} {
     daily
@@ -754,7 +787,7 @@ ${NGX_ACCESS_LOG} ${NGX_ERROR_LOG} {
     compress
     delaycompress
     notifempty
-    create 0640 www-data adm
+    create 0640 ${ngx_user} adm
     sharedscripts
     postrotate
         [ -s /run/nginx.pid ] && kill -USR1 \$(cat /run/nginx.pid) >/dev/null 2>&1 || true
@@ -770,7 +803,7 @@ patch_compose() {
   function ind(s) { match(s, /^ */); return RLENGTH }
   function blank(s) { return s ~ /^[ \t\r]*$/ }
   function comment(s) { return s ~ /^ *#/ }
-  { L[NR] = $0 }
+  { gsub(/\r$/, "", $0); L[NR] = $0 }
   END {
     n = NR; a = 0
     for (i = 1; i <= n; i++) if (L[i] ~ /^ +image: *[^ ]*remnawave\/node/) { a = i; break }
@@ -856,10 +889,12 @@ install_remnanode_if_wanted() {
   if [[ -z $skey ]]; then
     ask skey "Вставь SECRET_KEY из панели Remnawave (Nodes -> Add Node): "
   fi
-  # Снимаем возможные внешние кавычки, если скопировали из docker-compose целиком.
+  # Снимаем переводы строк, пробелы по краям и возможные внешние кавычки, если скопировали из compose целиком.
+  skey="$(printf '%s' "$skey" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//')"
   skey="${skey#\"}"; skey="${skey%\"}"
   skey="${skey#\'}"; skey="${skey%\'}"
   [[ -n $skey ]] || { warn "SECRET_KEY пустой, установку remnanode пропускаю"; return 1; }
+  local skey_yaml="${skey//$/\$\$}"
 
   if ! command -v docker >/dev/null 2>&1; then
     log "Установка Docker"
@@ -887,7 +922,7 @@ services:
         hard: 1048576
     environment:
       - NODE_PORT=${NODE_PORT}
-      - SECRET_KEY="${skey}"
+      - SECRET_KEY="${skey_yaml}"
     volumes:
       - '/dev/shm:/dev/shm'
       - '/etc/letsencrypt:/etc/letsencrypt:ro'
@@ -994,7 +1029,8 @@ generate_reality_keys() {
   REALITY_SID="$(openssl rand -hex 8 2>/dev/null || echo "a1b2c3d4e5f60718")"
 
   local out=""
-  if command -v docker >/dev/null 2>&1 && docker inspect --type container remnanode >/dev/null 2>&1; then
+  if command -v docker >/dev/null 2>&1 \
+     && [[ "$(docker inspect -f '{{.State.Running}}' remnanode 2>/dev/null || echo false)" == "true" ]]; then
     out="$(docker exec remnanode xray x25519 2>/dev/null || true)"
   elif command -v xray >/dev/null 2>&1; then
     out="$(xray x25519 2>/dev/null || true)"
@@ -1203,9 +1239,13 @@ cmd_status() {
   if command -v docker >/dev/null 2>&1 && docker inspect --type container remnanode >/dev/null 2>&1; then
     local st sock_in="нет" cert_in="нет"
     st="$(docker inspect -f '{{.State.Status}}' remnanode 2>/dev/null || echo '?')"
-    docker exec remnanode test -S "$SOCK" 2>/dev/null && sock_in="да"
-    docker exec remnanode test -r "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" 2>/dev/null && cert_in="да"
-    echo " remnanode:    ${st} (сокет внутри: ${sock_in}, сертификат внутри: ${cert_in})"
+    if [[ $st == "running" ]]; then
+      docker exec remnanode test -S "$SOCK" 2>/dev/null && sock_in="да"
+      docker exec remnanode test -r "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" 2>/dev/null && cert_in="да"
+      echo " remnanode:    ${st} (сокет внутри: ${sock_in}, сертификат внутри: ${cert_in})"
+    else
+      echo " remnanode:    ${st} (контейнер не запущен, проверка внутри недоступна)"
+    fi
   else
     echo " remnanode:    контейнер не обнаружен"
   fi
@@ -1246,9 +1286,10 @@ cmd_uninstall() {
   read -r -p "Удалить конфиги selfsni, сайт-заглушку и правила UFW? [y/N]: " ans </dev/tty || true
   [[ $ans =~ ^[Yy]$ ]] || { log "Отменено"; return 0; }
 
-  rm -f "$CONF" /etc/systemd/system/nginx.service.d/selfsni.conf \
+  rm -f "$CONF" "$SOCK" /etc/systemd/system/nginx.service.d/selfsni.conf \
         /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh \
         /etc/logrotate.d/selfsni /etc/sysctl.d/99-quic.conf /etc/sysctl.d/99-bbr.conf
+  rmdir /etc/systemd/system/nginx.service.d 2>/dev/null || true
   rm -rf "$WEBROOT" "$ACME_ROOT" "$STATE_DIR"
   rm -f /usr/local/bin/selfsni
   systemctl daemon-reload
@@ -1421,8 +1462,10 @@ load_state() {
 ufw_set_panel_ips() {
   local p
   for p in $OLD_PANEL_IP; do
-    [[ " $PANEL_IP " == *" $p "* ]] && continue
-    ufw --force delete allow from "$p" to any port "${NODE_PORT}" proto tcp >/dev/null 2>&1 || true
+    if [[ $OLD_NODE_PORT == "$NODE_PORT" && " $PANEL_IP " == *" $p "* ]]; then
+      continue
+    fi
+    ufw --force delete allow from "$p" to any port "${OLD_NODE_PORT}" proto tcp >/dev/null 2>&1 || true
   done
   for p in $PANEL_IP; do
     ufw allow from "$p" to any port "${NODE_PORT}" proto tcp
@@ -1437,16 +1480,17 @@ ufw_update_xhttp_port() {
 }
 
 update_mode() {
-  local new_domain new_ip new_xhttp_port new_xhttp_path new_theme
-  local dom_changed=0 ip_changed=0 xhttp_changed=0 theme_changed=0
+  local new_domain new_ip new_node_port new_xhttp_port new_xhttp_path new_theme
+  local dom_changed=0 ip_changed=0 node_port_changed=0 xhttp_changed=0 theme_changed=0
 
   new_domain="${ENV_DOMAIN:-}"
   new_ip="${ENV_PANEL_IP:-}"
+  new_node_port="${ENV_NODE_PORT:-}"
   new_xhttp_port="${ENV_XHTTP_PORT:-}"
   new_xhttp_path="${ENV_XHTTP_PATH:-}"
   new_theme="${ENV_THEME:-}"
 
-  if [[ -z $new_domain && -z $new_ip && -z $new_xhttp_port && -z $new_xhttp_path && -z $new_theme ]]; then
+  if [[ -z $new_domain && -z $new_ip && -z $new_node_port && -z $new_xhttp_port && -z $new_xhttp_path && -z $new_theme ]]; then
     ask new_domain "Новый домен (Enter = оставить ${OLD_DOMAIN}): "
     ask new_ip "Новый IP панели (Enter = оставить ${OLD_PANEL_IP:-не определён}): "
     ask new_xhttp_port "Новый порт xHTTP (Enter = оставить ${OLD_XHTTP_PORT}): "
@@ -1456,29 +1500,32 @@ update_mode() {
 
   new_domain="$(norm_domain "${new_domain:-$OLD_DOMAIN}")"
   new_ip="$(norm_ips "${new_ip:-$OLD_PANEL_IP}")"
+  new_node_port="${new_node_port:-$OLD_NODE_PORT}"
   new_xhttp_port="${new_xhttp_port:-$OLD_XHTTP_PORT}"
   new_xhttp_path="$(norm_xhttp_path "${new_xhttp_path:-$OLD_XHTTP_PATH}" "$new_domain")"
   new_theme="${new_theme:-$OLD_THEME}"
 
   valid_domain "$new_domain" || die "Некорректный домен: '$new_domain'"
   valid_ips "$new_ip" || die "IP панели не определён или некорректен, укажи его явно"
+  valid_port "$new_node_port" || die "Некорректный порт ноды: '$new_node_port'"
   valid_port "$new_xhttp_port" || die "Некорректный порт xHTTP: '$new_xhttp_port'"
-  [[ $new_xhttp_port != "443" && $new_xhttp_port != "80" && $new_xhttp_port != "$OLD_NODE_PORT" ]] \
-    || die "Порт xHTTP ($new_xhttp_port) не должен совпадать с 80, 443 или портом ноды ($OLD_NODE_PORT)"
+  [[ $new_xhttp_port != "443" && $new_xhttp_port != "80" && $new_xhttp_port != "$new_node_port" ]] \
+    || die "Порт xHTTP ($new_xhttp_port) не должен совпадать с 80, 443 или портом ноды ($new_node_port)"
   valid_xhttp_path "$new_xhttp_path" || die "Некорректный путь xHTTP: '$new_xhttp_path'"
 
   [[ $new_domain != "$OLD_DOMAIN" ]] && dom_changed=1
   [[ "$new_ip" != "$(norm_ips "$OLD_PANEL_IP")" ]] && ip_changed=1
+  [[ $new_node_port != "$OLD_NODE_PORT" ]] && node_port_changed=1
   [[ $new_xhttp_port != "$OLD_XHTTP_PORT" || $new_xhttp_path != "$OLD_XHTTP_PATH" ]] && xhttp_changed=1
   [[ $new_theme != "$OLD_THEME" ]] && theme_changed=1
 
-  CHANGED_DOMAIN=$dom_changed; CHANGED_IP=$ip_changed; CHANGED_XHTTP=$xhttp_changed
+  CHANGED_DOMAIN=$dom_changed; CHANGED_IP=$(( ip_changed || node_port_changed )); CHANGED_XHTTP=$xhttp_changed
 
-  DOMAIN="$OLD_DOMAIN"; PANEL_IP="$new_ip"; NODE_PORT="$OLD_NODE_PORT"
+  DOMAIN="$OLD_DOMAIN"; PANEL_IP="$new_ip"; NODE_PORT="$new_node_port"
   XHTTP_PORT="$new_xhttp_port"; XHTTP_PATH="$new_xhttp_path"; THEME_CHOICE="$new_theme"
   THEME_INDEX="${OLD_THEME:-1}"
 
-  if (( ! dom_changed && ! ip_changed && ! xhttp_changed && ! theme_changed )); then
+  if (( ! dom_changed && ! ip_changed && ! node_port_changed && ! xhttp_changed && ! theme_changed )); then
     setup_site
     setup_nginx_final
     write_remnawave_profile
@@ -1488,7 +1535,7 @@ update_mode() {
     return 0
   fi
 
-  if (( ip_changed )); then
+  if (( ip_changed || node_port_changed )); then
     log "Обновляю правило UFW для порта ${NODE_PORT}: ${OLD_PANEL_IP:-?} -> ${new_ip}"
     ufw_set_panel_ips
   fi
@@ -1501,6 +1548,8 @@ update_mode() {
   if (( dom_changed )); then
     DOMAIN="$new_domain"
     check_dns
+    mkdir -p "$ACME_ROOT"
+    systemctl is-active --quiet nginx || setup_nginx_http
     issue_cert                # при ошибке выходим до правки nginx: старый домен продолжает работать
     setup_site
     setup_nginx_final
@@ -1559,6 +1608,7 @@ main() {
 
   ENV_DOMAIN="${DOMAIN:-}"
   ENV_PANEL_IP="${PANEL_IP:-}"
+  ENV_NODE_PORT="${NODE_PORT:-}"
   ENV_XHTTP_PORT="${XHTTP_PORT:-}"
   ENV_XHTTP_PATH="${XHTTP_PATH:-}"
   ENV_THEME="${THEME:-}"
